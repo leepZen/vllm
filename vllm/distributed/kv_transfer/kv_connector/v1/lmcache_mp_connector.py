@@ -19,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.v1.attention.backend import AttentionMetadata
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.metrics.prefill_latency import trace_kv_load
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 from vllm.v1.utils import ConstantList
@@ -592,9 +593,10 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1):
             event = torch.cuda.Event(interprocess=True)
             event.record()
 
-        self.worker_adapter.batched_submit_retrieve_requests(
-            request_ids, ops, event, cache_salts=cache_salts
-        )
+        with trace_kv_load("lmcache_mp_retrieve_submit_host"):
+            self.worker_adapter.batched_submit_retrieve_requests(
+                request_ids, ops, event, cache_salts=cache_salts
+            )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         """
@@ -799,6 +801,24 @@ class LMCacheMPConnectorUpstream(KVConnectorBase_V1):
             "vLLM hit is: %d, Need to load is %d", num_computed_tokens, need_to_load
         )
         return need_to_load, need_to_load > 0
+
+    def take_mooncake_read_durations_ns(
+        self, request_id: str
+    ) -> tuple[int | None, ...]:
+        take = getattr(self.scheduler_adapter, "take_mooncake_read_durations_ns", None)
+        return () if take is None else take(request_id)
+
+    def take_mooncake_read_timings_ns(
+        self, request_id: str
+    ) -> tuple[dict[str, int | None], ...]:
+        take = getattr(self.scheduler_adapter, "take_mooncake_read_timings_ns", None)
+        if take is None:
+            return super().take_mooncake_read_timings_ns(request_id)
+        return take(request_id)
+
+    def get_prefill_cache_hit_details(self, request_id: str) -> tuple[int, bool] | None:
+        get_details = getattr(self.scheduler_adapter, "get_lookup_tier_hits", None)
+        return None if get_details is None else get_details(request_id)
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int

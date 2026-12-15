@@ -520,6 +520,29 @@ class KVConnectorBase_V1(ABC):
         """
         pass
 
+    def take_mooncake_read_durations_ns(
+        self, request_id: str
+    ) -> tuple[int | None, ...]:
+        """Consume new GET durations, with None for an unmeasured prefetch."""
+        return ()
+
+    def take_mooncake_read_timings_ns(
+        self, request_id: str
+    ) -> tuple[dict[str, int | None], ...]:
+        """Consume available Mooncake timings from completed prefetches."""
+        return tuple(
+            {"mooncake_read_ns": duration}
+            for duration in self.take_mooncake_read_durations_ns(request_id)
+        )
+
+    def get_prefill_cache_hit_details(self, request_id: str) -> tuple[int, bool] | None:
+        """Return the DRAM prefix length and whether the L2 hits are Mooncake's.
+
+        Called after a lookup returns a positive match and before allocation
+        state is passed to the connector. None means attribution is unavailable.
+        """
+        return None
+
     @abstractmethod
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int
