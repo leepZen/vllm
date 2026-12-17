@@ -267,6 +267,11 @@ def print_report(snapshot: dict[str, Any], details: bool, partial: bool) -> None
         table(("Request", *REQUEST_COLUMNS), rows)
         if "cache_hit_tokens" in engine:
             print("### Prefill cache hits (tokens)\n")
+            if any(spans.get("kv_retrieval") for spans in requests.values()):
+                print(
+                    "Worker attribution counts each token once. A token counts "
+                    "toward Mooncake if any rank loaded its shard from Mooncake.\n"
+                )
             hit_rows = [
                 (request_id, first_span(spans, "prefill_total"))
                 for request_id, spans in requests.items()
@@ -287,6 +292,11 @@ def print_report(snapshot: dict[str, Any], details: bool, partial: bool) -> None
             )
         print("### Cache lookup (ms)\n")
         print("Call sums cover lookup calls. The span also includes gaps.\n")
+        if any(spans.get("mooncake_read") for spans in requests.values()):
+            print(
+                "Each worker-measured Mooncake column shows the largest sum "
+                "of read times on any single rank.\n"
+            )
         table(
             (
                 "Request",

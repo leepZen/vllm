@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Opt-in prefill spans retained until the next measurement reset."""
 
-from collections.abc import Iterator
+from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -69,7 +70,101 @@ class _PrefillCacheHits:
             # The external interval begins where the HBM prefix ends.
             dram = max(0, min(dram_prefix, self.valid_prefix_tokens) - hbm)
             mooncake = external - dram if mooncake_l2 or dram == external else None
-        return dict(zip(_CACHE_HIT_FIELDS, (hbm, dram, mooncake), strict=True))
+        return {
+            "hbm_hit_tokens": hbm,
+            "dram_hit_tokens": dram,
+            "mooncake_hit_tokens": mooncake,
+            "external_hit_tokens": external,
+        }
+
+
+def _cache_hit_totals(requests: dict[str, Any]) -> dict[str, int | None]:
+    totals: dict[str, int | None] = {field: 0 for field in _CACHE_HIT_FIELDS}
+    for request in requests.values():
+        for prefill in request.get("prefill_total", ()):
+            for field, total in totals.items():
+                count = prefill.get(field)
+                totals[field] = (
+                    total + count if total is not None and count is not None else None
+                )
+    return totals
+
+
+def _worker_cache_hit_counts(
+    retrievals: list[dict[str, Any]], start: int, end: int
+) -> tuple[int, int] | None:
+    ranges_by_rank = defaultdict(set)
+    for span in retrievals:
+        ranges_by_rank[span["worker_rank"]].update(
+            (max(start, left), min(end, right), tier)
+            for left, right, tier in span["token_ranges"]
+            if left < end and start < right
+        )
+    mooncake_ranges = []
+    for ranges in ranges_by_rank.values():
+        cursor = start
+        for left, right, tier in sorted(ranges):
+            if left != cursor or tier not in ("dram", "mooncake"):
+                return None
+            if tier == "mooncake":
+                mooncake_ranges.append((left, right))
+            cursor = right
+        if cursor != end:
+            return None
+    if not ranges_by_rank:
+        return None
+
+    # A token needs a Mooncake read if any rank read its shard there.
+    mooncake = 0
+    cursor = start
+    for left, right in sorted(mooncake_ranges):
+        mooncake += max(0, right - max(left, cursor))
+        cursor = max(cursor, right)
+    return end - start - mooncake, mooncake
+
+
+def merge_worker_cache_stats(snapshot: dict[str, Any]) -> None:
+    """Add worker-side prefill reads to the scheduler's snapshot."""
+    requests = snapshot["requests"]
+    has_worker_stats = False
+    for request in requests.values():
+        retrievals = request.get("kv_retrieval", [])
+        reads = request.get("mooncake_read", [])
+        if not (retrievals or reads):
+            continue
+        has_worker_stats = True
+        loaded_only_from_dram = False
+        for prefill in request.get("prefill_total", ()):
+            external = prefill.get("external_hit_tokens", 0)
+            if not external or prefill.get("dram_hit_tokens") is not None:
+                continue
+            hbm = prefill["hbm_hit_tokens"]
+            counts = _worker_cache_hit_counts(retrievals, hbm, hbm + external)
+            if counts is not None:
+                prefill["dram_hit_tokens"], prefill["mooncake_hit_tokens"] = counts
+                loaded_only_from_dram = counts[1] == 0
+
+        reads_by_rank = defaultdict(list)
+        for read in reads:
+            reads_by_rank[read["worker_rank"]].append(read)
+        for lookup in request.get("cache_lookup", ()):
+            if lookup["source"] != "external":
+                continue
+            if reads:
+                for field in _MOONCAKE_TIMING_FIELDS:
+                    if lookup.get(field) is not None:
+                        continue
+                    if all(read.get(field) is not None for read in reads):
+                        lookup[field] = max(
+                            sum(read[field] for read in rank_reads)
+                            for rank_reads in reads_by_rank.values()
+                        )
+            elif loaded_only_from_dram:
+                for field in _MOONCAKE_TIMING_FIELDS:
+                    if lookup.get(field) is None:
+                        lookup[field] = 0
+    if has_worker_stats:
+        snapshot["cache_hit_tokens"] = _cache_hit_totals(requests)
 
 
 class SchedulerPrefillLatency(PrefillLatency):
@@ -218,21 +313,12 @@ class SchedulerPrefillLatency(PrefillLatency):
 
     def snapshot(self) -> dict[str, Any]:
         snapshot = super().snapshot()
-        totals: dict[str, int | None] = {field: 0 for field in _CACHE_HIT_FIELDS}
         for request in snapshot["requests"].values():
             for lookup in request.get("cache_lookup", ()):
                 if lookup["source"] == "external":
                     for field in _MOONCAKE_TIMING_FIELDS:
                         lookup.setdefault(field, None)
-            for prefill in request.get("prefill_total", ()):
-                for field, total in totals.items():
-                    count = prefill.get(field)
-                    totals[field] = (
-                        total + count
-                        if total is not None and count is not None
-                        else None
-                    )
-        snapshot["cache_hit_tokens"] = totals
+        snapshot["cache_hit_tokens"] = _cache_hit_totals(snapshot["requests"])
         return snapshot
 
     def reset(self) -> None:
@@ -261,6 +347,47 @@ def finish_request_kv_load(request_id: str, start_ns: int, boundary: str) -> Non
     if trace is not None and request_id in trace[1]:
         trace[0].record(
             request_id, "load_cache", start_ns, monotonic_ns(), boundary=boundary
+        )
+
+
+def _sum_known_durations(durations: Iterable[int | None]) -> int | None:
+    total = 0
+    for duration in durations:
+        if duration is None:
+            return None
+        total += duration
+    return total
+
+
+def record_kv_retrieval(
+    request_id: str,
+    start_ns: int,
+    token_ranges: Iterable[tuple[int, int, str]],
+    mooncake_reads: Iterable[tuple[int, int, int | None, int | None]],
+) -> None:
+    """Record the loaded prefix and native read observations from a worker."""
+    trace = _worker_trace.get()
+    if trace is None or request_id not in trace[1]:
+        return
+
+    recorder, _ = trace
+    ranges = list(token_ranges)
+    if ranges:
+        recorder.record(
+            request_id, "kv_retrieval", start_ns, monotonic_ns(), token_ranges=ranges
+        )
+    reads = list(mooncake_reads)
+    if reads:
+        starts, ends, query_times, get_times = zip(*reads)
+        recorder.record(
+            request_id,
+            "mooncake_read",
+            min(starts),
+            max(ends),
+            calls=len(reads),
+            mooncake_read_ns=sum(end - start for start, end in zip(starts, ends)),
+            mooncake_batch_query_ns=_sum_known_durations(query_times),
+            mooncake_batch_get_ns=_sum_known_durations(get_times),
         )
 
 

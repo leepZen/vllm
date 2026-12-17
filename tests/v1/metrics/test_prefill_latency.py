@@ -13,7 +13,13 @@ from fastapi.testclient import TestClient
 
 from vllm.entrypoints.serve.prefill_latency import router
 from vllm.v1.metrics.prefill_device import read_npu_profile
-from vllm.v1.metrics.prefill_latency import SchedulerPrefillLatency
+from vllm.v1.metrics.prefill_latency import (
+    PrefillLatency,
+    SchedulerPrefillLatency,
+    merge_worker_cache_stats,
+    record_kv_retrieval,
+    worker_trace,
+)
 
 
 def test_prefill_total_starts_at_engine_input_queue():
@@ -323,3 +329,74 @@ def test_report_displays_mooncake_read_ms_next_to_external_call_sum():
     assert "| measured | 0 | — | 1 | 1.000 | 5.250 | 0.250 | 4.750 |" in lookup
     assert "| no-read | 0 | — | 1 | 1.000 | 0.000 | 0.000 | 0.000 |" in lookup
     assert "| legacy | 0 | — | 1 | 0.000 | 1.500 | — | — |" in lookup
+
+
+def test_worker_retrieval_stats_reach_the_prefill_report():
+    scheduler = SchedulerPrefillLatency()
+    scheduler.enqueue("ssd")
+    scheduler.record_cache_lookup("ssd", 1, 2, source="external", matched_tokens=64)
+    scheduler.stage_cache_hits("ssd", 0, 64, None)
+    scheduler.trim_cache_hits("ssd", 48)
+    scheduler.finish("ssd", 3)
+    snapshot = scheduler.snapshot()
+    requests = snapshot["requests"]
+
+    ranks = [
+        (
+            [(0, 16, "dram"), (16, 64, "mooncake")],
+            (1_000_000, 7_000_000, 500_000, 4_000_000),
+        ),
+        (
+            [(0, 24, "dram"), (24, 64, "mooncake")],
+            (1_000_000, 5_000_000, 750_000, 3_000_000),
+        ),
+    ]
+    for rank, (ranges, read) in enumerate(ranks):
+        worker = PrefillLatency()
+        with worker_trace(worker, ("ssd",)):
+            record_kv_retrieval("ssd", 10, ranges, [read])
+        for segment, spans in worker.snapshot()["requests"]["ssd"].items():
+            requests["ssd"].setdefault(segment, []).extend(
+                {**span, "worker_rank": rank} for span in spans
+            )
+
+    merge_worker_cache_stats(snapshot)
+    assert snapshot["cache_hit_tokens"] == {
+        "hbm_hit_tokens": 0,
+        "dram_hit_tokens": 16,
+        "mooncake_hit_tokens": 32,
+    }
+    report = (
+        Path(__file__).resolve().parents[3] / "tools/profiler/report_prefill_latency.py"
+    )
+    output = subprocess.run(
+        [sys.executable, str(report), "-"],
+        input=json.dumps({"engines": [snapshot]}),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    ).stdout
+    assert "| ssd | 0 | 16 | 32 |" in output
+    assert "| ssd | 0 | — | 1 | 0.000 | 6.000 | 0.750 | 4.000 |" in output
+
+
+def test_worker_retrieval_does_not_fill_unknown_fields():
+    scheduler = SchedulerPrefillLatency()
+    scheduler.enqueue("mixed")
+    scheduler.record_cache_lookup("mixed", 1, 2, source="external", matched_tokens=16)
+    scheduler.stage_cache_hits("mixed", 0, 16, None)
+    scheduler.finish("mixed", 3)
+    snapshot = scheduler.snapshot()
+    request = snapshot["requests"]["mixed"]
+    request["kv_retrieval"] = [
+        {"worker_rank": 0, "token_ranges": [(0, 16, "mooncake")]},
+        {"worker_rank": 1, "token_ranges": [(0, 8, "dram")]},
+    ]
+    request["mooncake_read"] = [{"worker_rank": 0, "mooncake_read_ns": 100}]
+
+    merge_worker_cache_stats(snapshot)
+
+    assert request["prefill_total"][0]["mooncake_hit_tokens"] is None
+    assert request["cache_lookup"][0]["mooncake_read_ns"] == 100
+    assert request["cache_lookup"][0]["mooncake_batch_get_ns"] is None

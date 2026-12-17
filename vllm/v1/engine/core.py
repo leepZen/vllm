@@ -87,6 +87,7 @@ from vllm.v1.fault_tolerance.engine_core_sentinel import (
     fault_tolerant_wrapper,
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.metrics.prefill_latency import merge_worker_cache_stats
 from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -1004,6 +1005,7 @@ class EngineCore:
                         {**span, "worker_rank": worker["rank"], "host": worker["host"]}
                         for span in spans
                     )
+        merge_worker_cache_stats(snapshot)
         return {
             "engine_rank": self.vllm_config.parallel_config.data_parallel_index,
             **snapshot,
