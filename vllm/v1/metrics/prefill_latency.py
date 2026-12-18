@@ -364,17 +364,30 @@ def record_kv_retrieval(
     start_ns: int,
     token_ranges: Iterable[tuple[int, int, str]],
     mooncake_reads: Iterable[tuple[int, int, int | None, int | None]],
+    *,
+    failed: bool | None = None,
 ) -> None:
-    """Record the loaded prefix and native read observations from a worker."""
+    """Record the host retrieve call separately from its native Mooncake reads."""
     trace = _worker_trace.get()
     if trace is None or request_id not in trace[1]:
         return
 
     recorder, _ = trace
+    end_ns = monotonic_ns()
+    # The Ascend adapter also calls this on exceptions and empty retrievals.
+    # Token ranges alone do not tell us whether the entire load succeeded.
+    recorder.record(
+        request_id,
+        "load_cache",
+        start_ns,
+        end_ns,
+        boundary="lmcache_ascend_retrieve_host",
+        failed=failed,
+    )
     ranges = list(token_ranges)
     if ranges:
         recorder.record(
-            request_id, "kv_retrieval", start_ns, monotonic_ns(), token_ranges=ranges
+            request_id, "kv_retrieval", start_ns, end_ns, token_ranges=ranges
         )
     reads = list(mooncake_reads)
     if reads:

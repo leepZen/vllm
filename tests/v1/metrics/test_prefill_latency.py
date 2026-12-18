@@ -276,6 +276,20 @@ def test_mooncake_duration_keeps_zero_and_marks_incomplete_measurement():
     assert requests["retry"]["cache_lookup"][0]["mooncake_batch_query_ns"] is None
 
 
+def _render_report(snapshot: dict) -> str:
+    report = (
+        Path(__file__).resolve().parents[3] / "tools/profiler/report_prefill_latency.py"
+    )
+    return subprocess.run(
+        [sys.executable, str(report), "-"],
+        input=json.dumps({"engines": [snapshot]}),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    ).stdout
+
+
 def test_report_displays_mooncake_read_ms_next_to_external_call_sum():
     recorder = SchedulerPrefillLatency()
     for request_id, total, query, get in (
@@ -310,17 +324,7 @@ def test_report_displays_mooncake_read_ms_next_to_external_call_sum():
             }
         ]
     }
-    report = (
-        Path(__file__).resolve().parents[3] / "tools/profiler/report_prefill_latency.py"
-    )
-    output = subprocess.run(
-        [sys.executable, str(report), "-"],
-        input=json.dumps({"engines": [snapshot]}),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=True,
-    ).stdout
+    output = _render_report(snapshot)
     lookup = output.split("### Cache lookup (ms)", maxsplit=1)[1]
     assert (
         "External call sum | Mooncake read (ms) | Mooncake BatchQuery (ms) | "
@@ -353,32 +357,63 @@ def test_worker_retrieval_stats_reach_the_prefill_report():
     ]
     for rank, (ranges, read) in enumerate(ranks):
         worker = PrefillLatency()
-        with worker_trace(worker, ("ssd",)):
-            record_kv_retrieval("ssd", 10, ranges, [read])
+        with (
+            worker_trace(worker, ("ssd",)),
+            patch(
+                "vllm.v1.metrics.prefill_latency.monotonic_ns", return_value=8_000_010
+            ),
+        ):
+            record_kv_retrieval("ssd", 10, ranges, [read], failed=False)
         for segment, spans in worker.snapshot()["requests"]["ssd"].items():
             requests["ssd"].setdefault(segment, []).extend(
-                {**span, "worker_rank": rank} for span in spans
+                {**span, "worker_rank": rank, "host": "a5"} for span in spans
             )
 
     merge_worker_cache_stats(snapshot)
+    assert len(requests["ssd"]["load_cache"]) == 2
     assert snapshot["cache_hit_tokens"] == {
         "hbm_hit_tokens": 0,
         "dram_hit_tokens": 16,
         "mooncake_hit_tokens": 32,
     }
-    report = (
-        Path(__file__).resolve().parents[3] / "tools/profiler/report_prefill_latency.py"
-    )
-    output = subprocess.run(
-        [sys.executable, str(report), "-"],
-        input=json.dumps({"engines": [snapshot]}),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=True,
-    ).stdout
+    output = _render_report(snapshot)
     assert "| ssd | 0 | 16 | 32 |" in output
     assert "| ssd | 0 | — | 1 | 0.000 | 6.000 | 0.750 | 4.000 |" in output
+    loads = output.split("### KV loads (ms)")[1].split("### Worker")[0]
+    for rank in range(2):
+        row = f"| ssd | lmcache_ascend_retrieve_host | {rank} | a5 | 1 | 0 | 8.000 |"
+        assert loads.count(row) == 1
+
+
+def test_kv_load_report_accepts_legacy_retrievals_without_double_counting():
+    retrieval = {"worker_rank": 3, "host": "a5", "duration_ns": 2_000_000}
+    requests = {
+        "old": {"kv_retrieval": [retrieval, retrieval]},
+        "both": {
+            "kv_retrieval": [retrieval],
+            "load_cache": [{**retrieval, "boundary": "explicit", "failed": True}],
+        },
+    }
+    output = _render_report({"requests": requests})
+    loads = output.split("### KV loads (ms)")[1].split("### Worker")[0]
+    assert "| old | lmcache_ascend_retrieve_host | 3 | a5 | 2 | — | 4.000 |" in loads
+    assert "| both | explicit | 3 | a5 | 1 | 1 | 2.000 |" in loads
+    assert loads.count("| both |") == 1
+
+
+def test_kv_load_timing_does_not_require_mooncake_reads_or_a_token_range():
+    worker = PrefillLatency()
+    with worker_trace(worker, ("dram", "empty")):
+        record_kv_retrieval("dram", 1, [(0, 16, "dram")], [])
+        record_kv_retrieval("empty", 1, [], [], failed=True)
+        record_kv_retrieval("untracked", 1, [], [])
+    requests = worker.snapshot()["requests"]
+    assert set(requests) == {"dram", "empty"}
+    load = requests["dram"]["load_cache"][0]
+    assert load["duration_ns"] == requests["dram"]["kv_retrieval"][0]["duration_ns"]
+    assert load["failed"] is None
+    assert set(requests["empty"]) == {"load_cache"}
+    assert requests["empty"]["load_cache"][0]["failed"] is True
 
 
 def test_worker_retrieval_does_not_fill_unknown_fields():

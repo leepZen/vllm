@@ -155,7 +155,13 @@ def print_cache_loads(requests: dict[str, Any]) -> None:
     print("### KV loads (ms)\n")
     loads = defaultdict(list)
     for request_id, spans in requests.items():
-        for span in spans.get("load_cache", []):
+        # Older Ascend workers only recorded the same host interval alongside
+        # the token ranges. Prefer explicit load events to avoid counting twice.
+        records = spans.get("load_cache") or [
+            {**span, "boundary": "lmcache_ascend_retrieve_host", "failed": None}
+            for span in spans.get("kv_retrieval", ())
+        ]
+        for span in records:
             key = (
                 request_id,
                 span.get("boundary", MISSING),
@@ -172,7 +178,9 @@ def print_cache_loads(requests: dict[str, Any]) -> None:
             (
                 *key,
                 len(spans),
-                sum(span.get("failed") is True for span in spans),
+                MISSING
+                if any(span.get("failed", False) is None for span in spans)
+                else sum(span.get("failed") is True for span in spans),
                 ms(sum(span["duration_ns"] for span in spans)),
             )
             for key, spans in loads.items()
